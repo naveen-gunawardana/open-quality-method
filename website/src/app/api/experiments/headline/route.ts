@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { supabaseServer } from "@/lib/supabase";
-import { sanitizeHeadlineAssignment } from "@/lib/conversion-analytics";
+import { ACTIVE_HEADLINE_VARIANTS, sanitizeHeadlineAssignment } from "@/lib/conversion-analytics";
 
 export async function POST(request: Request) {
   const origin = request.headers.get("origin");
@@ -13,7 +13,7 @@ export async function POST(request: Request) {
     if (body.length > 1024) return new NextResponse(null, { status: 413 });
     assignment = sanitizeHeadlineAssignment(JSON.parse(body));
   } catch { return new NextResponse(null, { status: 400 }); }
-  if (!assignment) return new NextResponse(null, { status: 400 });
+  if (!assignment || !ACTIVE_HEADLINE_VARIANTS.includes(assignment.variant)) return new NextResponse(null, { status: 400 });
   const ip = (request.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() || "unknown";
   const network_hash = createHash("sha256").update(`${process.env.REVIEW_SALT ?? "oqm"}:${ip}`).digest("hex");
   try {

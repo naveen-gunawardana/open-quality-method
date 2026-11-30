@@ -7,8 +7,9 @@ const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext
 const api=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const visitor='4ed76815-3442-4fb7-b660-382afed057d0';
 const assignment={experiment:'hero-headline-v1',visitor,variant:4};
-test('ten arms and strict versioned attribution survive server validation',()=>{
+test('all historical arms retain strict versioned attribution',()=>{
   assert.equal(api.HEADLINE_VARIANTS.length,10);
+  assert.deepEqual(api.ACTIVE_HEADLINE_VARIANTS,[0,4,5,7]);
   assert.deepEqual(api.HEADLINE_VARIANTS[0],['Stop TikTok from','compressing your video.']);
   assert.deepEqual(api.sanitizeHeadlineAssignment({...assignment,email:'secret'}),assignment);
   for(const variant of [-1,10,NaN,0.5,'1']) assert.equal(api.sanitizeHeadlineAssignment({...assignment,variant}),undefined);
@@ -23,8 +24,14 @@ test('sticky allocation, exposure retry and deduplication, attribution across pa
   globalThis.localStorage={getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v)};
   let calls=0,payload;
   try {
+    const key=assignment.experiment;
+    values.set(key,JSON.stringify(assignment));
+    assert.deepEqual(api.headlineAssignment(),assignment);
+    const retired={...assignment,variant:1};
+    values.set(key,JSON.stringify(retired));
     const a=api.headlineAssignment();
-    assert.ok(a.variant>=0 && a.variant<10);
+    assert.ok(api.ACTIVE_HEADLINE_VARIANTS.includes(a.variant));
+    assert.notEqual(a.visitor,retired.visitor);
     assert.deepEqual(api.headlineAssignment(),a);
     assert.equal(api.exposedHeadline(),undefined);
     globalThis.fetch=async()=>{calls++;return {ok:false};};
@@ -76,6 +83,10 @@ test('exposure API gates rollout on storage, rejects bad input, deduplicates and
     assert.equal((await POST(req(assignment))).status,503);
     unavailable=false;assert.equal((await GET()).status,204);
     assert.equal((await POST(req({...assignment,variant:10}))).status,400);
+    for(const variant of [1,2,3,6,8,9]) {
+      assert.equal((await POST(req({...assignment,variant}))).status,400);
+      assert.deepEqual(api.sanitizeHeadlineAssignment({...assignment,variant}),{...assignment,variant});
+    }
     assert.equal((await POST(req(assignment,{origin:'https://other.example'}))).status,403);
     assert.equal((await POST(req(assignment,{'content-length':'2048'}))).status,413);
     count=1000;assert.equal((await POST(req(assignment))).status,429);

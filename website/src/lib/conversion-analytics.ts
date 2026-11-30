@@ -110,7 +110,7 @@ export function trackConversion(run: TrackedRun, event: AnalyticsEvent, preset: 
 }
 
 
-// Version the experiment whenever its wording or allocation changes. One equal arm per browser.
+// Keep the original variant IDs for attribution and historical reporting.
 export const HEADLINE_EXPERIMENT = "hero-headline-v1";
 export const HEADLINE_VARIANTS = [
   ["Stop TikTok from", "compressing your video."],
@@ -124,6 +124,7 @@ export const HEADLINE_VARIANTS = [
   ["1080p. 4K. 60 fps.", "One free upload method."],
   ["A free upload method.", "Built for TikTok editors."],
 ] as const;
+export const ACTIVE_HEADLINE_VARIANTS: readonly number[] = [0, 4, 5, 7];
 const HEADLINE_KEY = HEADLINE_EXPERIMENT;
 const EXPOSURE_KEY = `${HEADLINE_KEY}-exposed`;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
@@ -137,11 +138,11 @@ export function sanitizeHeadlineAssignment(value: unknown): HeadlineAssignment |
 export function headlineAssignment(): HeadlineAssignment | undefined {
   try {
     const stored = sanitizeHeadlineAssignment(JSON.parse(localStorage.getItem(HEADLINE_KEY) ?? "null"));
-    if (stored) return stored;
-    // Rejection sampling keeps all ten arms equally likely.
-    const bytes = new Uint32Array(1);
-    do { crypto.getRandomValues(bytes); } while (bytes[0] >= 4294967290);
-    const value: HeadlineAssignment = { experiment: HEADLINE_EXPERIMENT, visitor: crypto.randomUUID(), variant: bytes[0] % HEADLINE_VARIANTS.length };
+    if (stored && ACTIVE_HEADLINE_VARIANTS.includes(stored.variant)) return stored;
+    // Four arms divide the 32-bit range evenly. A fresh ID preserves any prior exposure.
+    const [random] = crypto.getRandomValues(new Uint32Array(1));
+    const variant = ACTIVE_HEADLINE_VARIANTS[random % ACTIVE_HEADLINE_VARIANTS.length];
+    const value: HeadlineAssignment = { experiment: HEADLINE_EXPERIMENT, visitor: crypto.randomUUID(), variant };
     localStorage.setItem(HEADLINE_KEY, JSON.stringify(value));
     return value;
   } catch { return undefined; } // Storage disabled: control headline, excluded from the experiment.
