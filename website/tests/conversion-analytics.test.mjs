@@ -40,6 +40,31 @@ test('reporting failure cannot fail conversion and filenames never leave the cli
   } finally {globalThis.fetch=original;}
 });
 
+test('failure diagnostics are allowlisted and retry transient delivery with the same event', async () => {
+  const original = globalThis.fetch;
+  const payloads = [];
+  const run = {analyticsId:runId,file:new File(['test'],'private.mov'),recipe:{}};
+  try {
+    globalThis.fetch = async (_url, options) => {
+      payloads.push(JSON.parse(options.body));
+      return {status:payloads.length === 1 ? 503 : 204};
+    };
+    trackConversion(run,'failed','silent-tail',123,{
+      stage:'patch',error:new Error('Silent-tail: unsupported file layout or already patched file. private.mov'),
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(payloads.length,2);
+    assert.deepEqual(payloads[0],payloads[1]);
+    assert.deepEqual(payloads[0].settings.failure,{stage:'patch',reason:'unsupported-mp4-layout'});
+    assert.doesNotMatch(JSON.stringify(payloads),/private|already patched file/);
+    assert.deepEqual(sanitizeAnalytics(payloads[0]).settings.failure,payloads[0].settings.failure);
+    assert.deepEqual(sanitizeAnalytics({run_id:runId,event:'failed',settings:{
+      failure:{stage:'patch',reason:'private.mov',stack:'private'},
+    }}).settings.failure,{stage:'patch'});
+    assert.equal(sanitizeAnalytics({...payloads[0],event:'succeeded'}).settings.failure,undefined);
+  } finally { globalThis.fetch = original; }
+});
+
 test('analytics endpoint validates requests, strips extras and never increments usage', async () => {
   const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
   const { pathToFileURL, fileURLToPath } = await import('node:url');

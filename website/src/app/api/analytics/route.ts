@@ -28,7 +28,9 @@ export async function POST(request: Request) {
     if (error) throw error;
     return new NextResponse(null, { status: 204 });
   } catch {
-    console.error("Conversion analytics could not be saved");
+    console.error("Conversion analytics could not be saved", {
+      event: event.event, stage: event.settings.failure?.stage, reason: event.settings.failure?.reason,
+    });
     return NextResponse.json({ error: "could not save analytics" }, { status: 503 });
   }
 }

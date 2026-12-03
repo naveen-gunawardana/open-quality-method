@@ -14,6 +14,7 @@ import {
   type EncodeOptions,
   type Recipe,
   type Stage,
+  type StageId,
 } from "@/lib/oqm/pipeline";
 
 type Run = {
@@ -120,18 +121,25 @@ export default function Converter({
         if (!run || closed.current) break;
         const controller = new AbortController();
         abort.current = controller;
-        update(run.id, { status: "running", stage: { label: "Starting", progress: null } });
+        let stage: StageId = "start";
+        update(run.id, { status: "running", stage: { id: stage, label: "Starting", progress: null } });
         const startedAt = performance.now();
         const analyticsPreset = presetFor(run.recipe);
         trackConversion(run, "started", analyticsPreset);
         try {
-          const result = await convert(run.file, run.recipe, (stage) => update(run.id, { stage }), controller.signal, (codec) => { run.sourceCodec = codec; update(run.id, { sourceCodec: codec }); });
+          const result = await convert(run.file, run.recipe, (progress) => {
+            stage = progress.id;
+            update(run.id, { stage: progress });
+          }, controller.signal, (codec) => { run.sourceCodec = codec; update(run.id, { sourceCodec: codec }); });
           if (closed.current || controller.signal.aborted) throw new OqmError("Stopped.");
-          trackConversion({ ...run, result }, result.checks.every(c => c.ok || c.warn) ? "succeeded" : "check_failed", analyticsPreset, performance.now() - startedAt);
-          update(run.id, { status: "done", result, url: URL.createObjectURL(result.blob) });
-          if (result.checks.every((check) => check.ok || check.warn)) count(run);
+          stage = "output";
+          const url = URL.createObjectURL(result.blob);
+          const passed = result.checks.every(check => check.ok || check.warn);
+          update(run.id, { status: "done", result, url });
+          trackConversion({ ...run, result }, passed ? "succeeded" : "check_failed", analyticsPreset, performance.now() - startedAt, { stage: "verify" });
+          if (passed) count(run);
         } catch (error) {
-          trackConversion(run, controller.signal.aborted ? "cancelled" : "failed", analyticsPreset, performance.now() - startedAt, error);
+          trackConversion(run, controller.signal.aborted ? "cancelled" : "failed", analyticsPreset, performance.now() - startedAt, { stage, error });
           const message = controller.signal.aborted
             ? "Stopped."
             : error instanceof OqmError

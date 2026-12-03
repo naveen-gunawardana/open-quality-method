@@ -1,4 +1,4 @@
-import type { ConvertResult, Recipe } from "./oqm/pipeline";
+import type { ConvertResult, Recipe, StageId } from "./oqm/pipeline";
 
 const EVENTS = ["started", "succeeded", "check_failed", "failed", "cancelled", "downloaded"] as const;
 export type AnalyticsEvent = typeof EVENTS[number];
@@ -6,6 +6,9 @@ const SOURCE_CODECS = ["avc", "hevc", "vp9", "vp8", "av1", "prores", "unknown"];
 const PRESETS = ["silent-tail", "current", "1080p", "4k", "noreencode", "longgop", "videodecoy", "minimal", "control", "clean", "custom"];
 const PATCHES = ["faststart", "strip-free", "zero-times", "mvhd-unknown-duration", "video-elst-plus-one", "decoy-audio", "decoy-video", "clean-metadata", "trailing-pad"];
 const FAILURES = ["decode", "encode", "hdr", "input", "silent-tail", "other"];
+const FAILURE_STAGES = ["start", "read", "decode", "encode", "remux", "keep-original", "patch", "verify", "output"] as const satisfies readonly StageId[];
+const FAILURE_REASONS = ["missing-audio", "missing-video", "unreadable-input", "prores-unavailable", "unsupported-hdr",
+  "unsupported-mp4-layout", "unsupported-aac", "unsupported-audio-timing", "validation-failed", "other"] as const;
 const object = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
 const choice = (v: unknown, options: readonly unknown[]) => options.includes(v) ? v : undefined;
 const number = (v: unknown, max: number) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= max ? v : undefined;
@@ -56,11 +59,17 @@ function encodeSettings(value: unknown) {
 export function sanitizeAnalytics(value: unknown) {
   const v = object(value), r = object(v.settings), p = object(r.patch), source = object(v.source), result = object(v.result);
   if (typeof v.run_id !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(v.run_id) || !choice(v.event, EVENTS)) return null;
+  const diagnostic = object(r.failure);
+  const stage = choice(diagnostic.stage, FAILURE_STAGES);
+  const reason = choice(diagnostic.reason, FAILURE_REASONS);
+  const failure = (v.event === "failed" || v.event === "check_failed" || v.event === "cancelled") && stage
+    ? { stage, ...(v.event !== "cancelled" && reason ? { reason } : {}) } : undefined;
   return {
     run_id: v.run_id, event: v.event as AnalyticsEvent,
     mode: choice(v.mode, ["single", "ab"]) ?? "single", preset: choice(v.preset, PRESETS) ?? "custom",
     settings: { ...(sanitizeHeadlineAssignment(v.headline ?? r.headline) ? { headline: sanitizeHeadlineAssignment(v.headline ?? r.headline) } : {}), method: r.method === "silent-tail" ? "silent-tail" : "legacy", encode: encodeSettings(r.encode),
       ...(sanitizeAttribution(v.attribution ?? r.attribution) ? { attribution: sanitizeAttribution(v.attribution ?? r.attribution) } : {}),
+      ...(failure ? { failure } : {}),
       patch: { enabled: Array.isArray(p.enabled) ? [...new Set(p.enabled.filter(x => PATCHES.includes(x)))].slice(0, 9) : [],
         inflate: number(p.inflate, 1000), dummySize: p.dummySize === null ? null : number(p.dummySize, 100000), trailingBytes: number(p.trailingBytes, 100000000) },
       ...((v.shared_encode ?? r.shared_encode) ? { shared_encode: encodeSettings(v.shared_encode ?? r.shared_encode) } : {}) },
@@ -83,6 +92,19 @@ export function failureCategory(error: unknown) {
   return "other";
 }
 
+function failureReason(error: unknown): typeof FAILURE_REASONS[number] {
+  const message = error instanceof Error ? error.message : "";
+  if (/^This video has no audio track/i.test(message)) return "missing-audio";
+  if (/^No video track found/i.test(message)) return "missing-video";
+  if (/^This file couldn't be read as a video/i.test(message)) return "unreadable-input";
+  if (/^ProRes support couldn't load/i.test(message)) return "prores-unavailable";
+  if (/^HDR\/wide-gamut/i.test(message)) return "unsupported-hdr";
+  if (/^Silent-tail: (?:unsupported file layout|unsupported movie index|unsupported or malformed MP4)/i.test(message)) return "unsupported-mp4-layout";
+  if (/^Silent-tail: (?:audio must be|unsupported AAC|invalid AAC|missing AAC|truncated AAC|unsupported audio sample descriptions)/i.test(message)) return "unsupported-aac";
+  if (/^Silent-tail: (?:.*audio timing|.*audio duration|.*edit list|unsupported priming trim)/i.test(message)) return "unsupported-audio-timing";
+  return "other";
+}
+
 export function clientEnvironment(ua: string) {
   return { browser: /Edg\//.test(ua) ? "edge" : /Firefox\//.test(ua) ? "firefox" : /Chrome\//.test(ua) ? "chrome" : /Safari\//.test(ua) ? "safari" : "other",
     os: /Android/.test(ua) ? "android" : /iPhone|iPad/.test(ua) ? "ios" : /Windows/.test(ua) ? "windows" : /Macintosh/.test(ua) ? "macos" : /Linux/.test(ua) ? "linux" : "other" };
@@ -93,19 +115,30 @@ export function analyticsRunId() {
 }
 
 type TrackedRun = { analyticsId: string; file: File; recipe: Recipe; comparisonEncode?: Recipe["encode"]; result?: ConvertResult; sourceCodec?: string };
-export function trackConversion(run: TrackedRun, event: AnalyticsEvent, preset: string, elapsed?: number, error?: unknown) {
+export function trackConversion(run: TrackedRun, event: AnalyticsEvent, preset: string, elapsed?: number,
+  failure?: { stage: StageId; error?: unknown }) {
   // Analytics is best effort and cannot block patching, counting or downloading.
   try {
     const info = run.result?.info;
+    const error = failure?.error;
+    const retry = event === "failed" || event === "check_failed";
     const payload = sanitizeAnalytics({ run_id: run.analyticsId, event, mode: run.comparisonEncode ? "ab" : "single", preset,
-      settings: run.recipe, headline: exposedHeadline(), shared_encode: run.comparisonEncode, attribution: currentAttribution(),
+      settings: { ...run.recipe, failure: failure && { stage: failure.stage,
+        reason: event === "check_failed" ? "validation-failed" : failureReason(error) } }, headline: exposedHeadline(), shared_encode: run.comparisonEncode, attribution: currentAttribution(),
       source: { container: run.file.name.split(".").pop()?.toLowerCase(), size_mb: Math.round(run.file.size / 1048576 * 10) / 10, codec: run.sourceCodec },
       result: info ? { ...info, codec: /^(avc|h264)/i.test(info.codec) ? "avc" : /^(hev|hvc|h265)/i.test(info.codec) ? "hevc" : /^(vp09|vp9)/i.test(info.codec) ? "vp9" : /^(av01|av1)/i.test(info.codec) ? "av1" : "other",
         fallback: !!run.result!.fallback, size_mb: Math.round(run.result!.blob.size / 1048576 * 10) / 10,
         warnings: run.result!.checks.filter(c => !c.ok && c.warn).length, failed_checks: run.result!.checks.filter(c => !c.ok && !c.warn).length } : undefined,
       elapsed_ms: elapsed == null ? undefined : Math.round(elapsed), failure_category: error ? failureCategory(error) : undefined });
     if (!payload) return;
-    void fetch("/api/analytics", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), keepalive: true }).catch(() => {});
+    const body = JSON.stringify(payload);
+    const send = () => fetch("/api/analytics", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true });
+    // The server deduplicates by run and event, including when a response is lost after saving.
+    void send().then(response => {
+      if (retry && response.status >= 500) return send();
+    }, () => {
+      if (retry) return send();
+    }).catch(() => {});
   } catch {}
 }
 

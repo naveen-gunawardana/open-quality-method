@@ -71,7 +71,8 @@ export function sameRecipe(a: Recipe, b: Recipe): boolean {
     && JSON.stringify([...new Set(a.patch.enabled)].sort()) === JSON.stringify([...new Set(b.patch.enabled)].sort());
 }
 
-export type Stage = { label: string; progress: number | null };
+export type StageId = "start" | "read" | "decode" | "encode" | "remux" | "keep-original" | "patch" | "verify" | "output";
+export type Stage = { id: StageId; label: string; progress: number | null };
 
 /** Codecs an MP4 can keep as-is when this browser can't rebuild the video. */
 const KEEPABLE = ["avc", "hevc"];
@@ -149,9 +150,10 @@ let proresDecoderReady: Promise<void> | undefined;
 
 /** Load the local software decoder only for ProRes inputs, before capability checks cache their result. */
 export async function prepareInputDecoders(input: Input, onStage: (s: Stage) => void = () => {}, signal?: AbortSignal) {
+  onStage({ id: "decode", label: "Checking input codecs", progress: null });
   const video = await input.getPrimaryVideoTrack();
   if (video?.codec === "prores") {
-    onStage({ label: "Loading ProRes support", progress: null });
+    onStage({ id: "decode", label: "Loading ProRes support", progress: null });
     proresDecoderReady ??= import("@mediabunny/prores")
       .then(({ registerProresDecoder }) => { registerProresDecoder(); })
       .catch((error) => { proresDecoderReady = undefined; throw error; });
@@ -173,7 +175,7 @@ export async function prepareInputDecoders(input: Input, onStage: (s: Stage) => 
   }
 }
 
-async function runConversion(conversion: Conversion, onStage: (s: Stage) => void, label: string, signal?: AbortSignal) {
+async function runConversion(conversion: Conversion, onStage: (s: Stage) => void, stage: Stage, signal?: AbortSignal) {
   if (signal?.aborted) {
     await conversion.cancel();
     throw new OqmError("Stopped.");
@@ -185,7 +187,7 @@ async function runConversion(conversion: Conversion, onStage: (s: Stage) => void
   }
   const abort = () => void conversion.cancel().catch(() => {});
   signal?.addEventListener("abort", abort);
-  conversion.onProgress = (p) => onStage({ label, progress: p });
+  conversion.onProgress = (p) => onStage({ ...stage, progress: p });
   try {
     await conversion.execute();
     if (signal?.aborted) throw new OqmError("Stopped.");
@@ -208,6 +210,8 @@ async function reencode(file: Blob, src: Probe, e: EncodeOptions, onStage: (s: S
 }
 
 async function reencodeOnce(file: Blob, src: Probe, e: EncodeOptions, audioBps: number, onStage: (s: Stage) => void, signal?: AbortSignal, stereo = false) {
+  const stage: Stage = { id: "encode", label: "Re-encoding", progress: null };
+  onStage(stage);
   if (src.hdr) throw new OqmError("HDR/wide-gamut re-encoding needs explicit colour conversion. Use an SDR master; test HDR separately.");
   if (typeof VideoEncoder === "undefined") {
     throw new CannotReencode("This browser can't encode video. Use a recent Chrome, Edge or Safari, or turn off re-encode in the options.");
@@ -225,6 +229,7 @@ async function reencodeOnce(file: Blob, src: Probe, e: EncodeOptions, audioBps: 
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
   try {
     await prepareInputDecoders(input, onStage, signal);
+    onStage(stage);
     const conversion = await Conversion.init({
       input,
       output,
@@ -245,7 +250,7 @@ async function reencodeOnce(file: Blob, src: Probe, e: EncodeOptions, audioBps: 
       // The desktop app strips metadata on export (-map_metadata -1).
       tags: () => ({}),
     });
-    await runConversion(conversion, onStage, "Re-encoding", signal);
+    await runConversion(conversion, onStage, stage, signal);
   } finally {
     input.dispose();
   }
@@ -254,6 +259,8 @@ async function reencodeOnce(file: Blob, src: Probe, e: EncodeOptions, audioBps: 
 
 /** Stream-copy the primary video + audio into a clean MP4. Only used when the file isn't patchable as-is. */
 async function remux(file: Blob, onStage: (s: Stage) => void, signal?: AbortSignal) {
+  const stage: Stage = { id: "remux", label: "Repackaging", progress: null };
+  onStage(stage);
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
   try {
@@ -261,7 +268,7 @@ async function remux(file: Blob, onStage: (s: Stage) => void, signal?: AbortSign
     if (conversion.discardedTracks.some((d) => d.track.type === "video")) {
       throw new OqmError("This video's format can't be kept as-is in an MP4. Turn on re-encode in the options.");
     }
-    await runConversion(conversion, onStage, "Repackaging", signal);
+    await runConversion(conversion, onStage, stage, signal);
   } finally {
     input.dispose();
   }
@@ -270,6 +277,8 @@ async function remux(file: Blob, onStage: (s: Stage) => void, signal?: AbortSign
 
 /** Keep the encoded video; keep AAC-LC stereo audio too, and convert any other audio to it. No video decoder needed. */
 async function keepVideo(file: Blob, audioKbps: number, onStage: (s: Stage) => void, signal?: AbortSignal) {
+  const stage: Stage = { id: "keep-original", label: "Keeping your original video", progress: null };
+  onStage(stage);
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
   try {
@@ -282,7 +291,7 @@ async function keepVideo(file: Blob, audioKbps: number, onStage: (s: Stage) => v
       video: { codec: video?.codec ?? undefined },
       audio: ready ? { codec: "aac" } : { codec: "aac", bitrate: audioBitrate(audioKbps, 2), sampleRate: 48000, numberOfChannels: 2, forceTranscode: true },
     });
-    await runConversion(conversion, onStage, "Keeping your original video", signal);
+    await runConversion(conversion, onStage, stage, signal);
   } finally {
     input.dispose();
   }
@@ -300,7 +309,7 @@ export async function convert(
   onSource: (codec: string) => void = () => {},
 ): Promise<ConvertResult> {
   if (signal?.aborted) throw new OqmError("Stopped.");
-  onStage({ label: "Reading your video", progress: null });
+  onStage({ id: "read", label: "Reading your video", progress: null });
   const src = await probe(file);
   if (signal?.aborted) throw new OqmError("Stopped.");
 
@@ -331,11 +340,11 @@ export async function convert(
   else if (!(await isPatchReady(file))) base = await remux(file, onStage, signal);
   if (signal?.aborted) throw new OqmError("Stopped.");
 
-  onStage({ label: "Applying the patch", progress: null });
+  onStage({ id: "patch", label: "Applying the patch", progress: null });
   const result = recipe.method === "silent-tail" ? await silentTail(base) : await patchVideo(base, recipe.patch);
   if (signal?.aborted) throw new OqmError("Stopped.");
 
-  onStage({ label: "Checking the result", progress: null });
+  onStage({ id: "verify", label: "Checking the result", progress: null });
   const before = base === file ? src : await probe(base);
   const after = await probe(result.blob);
   if (signal?.aborted) throw new OqmError("Stopped.");

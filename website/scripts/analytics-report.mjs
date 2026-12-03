@@ -13,11 +13,17 @@ for (let offset = 0; offset < 50000; offset += 1000) {
 const tally = (rows, key) => Object.fromEntries([...new Set(rows.map(key))].map(k => [k, rows.filter(r => key(r) === k).length]));
 const started = events.filter(r => r.event === 'started');
 const finished = events.filter(r => ['succeeded', 'check_failed', 'failed', 'cancelled'].includes(r.event));
+const failures = finished.filter(r => r.event === 'failed' || r.event === 'check_failed');
+const terminalRuns = new Set(finished.map(r => r.run_id));
 const timings = finished.filter(r => Number.isFinite(r.elapsed_ms)).map(r => r.elapsed_ms).sort((a,b) => a-b);
 console.log(JSON.stringify({ since, asOf: new Date().toISOString(), events: events.length, truncated: events.length === 50000,
   note: 'Reports are best effort. Network hashes are not unique people. Downloaded means the download link was clicked. Started runs without a finish may indicate a closed tab or missing report.',
   starts: started.length, distinctNetworks: new Set(started.map(r => r.ip_hash)).size,
-  outcomes: tally(finished, r => r.event), presets: tally(started, r => r.preset),
+  outcomes: tally(finished, r => r.event),
+  startsWithoutReportedFinish: started.filter(r => !terminalRuns.has(r.run_id)).length,
+  failuresByStage: tally(failures, r => r.settings.failure?.stage ?? 'unreported'),
+  failuresByReason: tally(failures, r => r.settings.failure?.reason ?? 'unreported'),
+  presets: tally(started, r => r.preset),
   methods: tally(started, r => r.settings.method), reencode: tally(started, r => String((r.settings.shared_encode ?? r.settings.encode).reencode)),
   formats: tally(started, r => r.source.container), browsers: tally(started, r => r.browser), operatingSystems: tally(started, r => r.os),
   countries: tally(started, r => r.country ?? 'unknown'), failureCategories: tally(finished.filter(r=>r.failure_category),r=>r.failure_category),
