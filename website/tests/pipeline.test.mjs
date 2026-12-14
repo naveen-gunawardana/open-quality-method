@@ -44,6 +44,7 @@ test("the patcher offers only silent-tail and keeps the basic options", async ()
   assert.match(html, /role="region"/);
   for (const id of ["size", "fps", "audio"]) assert.match(html, new RegExp(`<select id="setting-${id}"`), "basic option kept: " + id);
   assert.match(html, /Re-encode before patching/);
+  assert.match(html, /SDR \(Rec\. 709\) MP4 with H\.264 video and AAC stereo audio/);
   assert.match(html, /Silent-tail/);
   assert.doesNotMatch(html, /<label>Preset|Original OQM|Container patches|Decoy|Make local comparison/);
   assert.match(html, /<button[^>]*disabled=""[^>]*>Start patching<svg/);
@@ -92,6 +93,39 @@ test("a video without audio is refused before encoding with a clear message", as
   const made = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=30:d=0.2", "-c:v", "libx264", "-pix_fmt", "yuv420p", source]);
   assert.equal(made.status, 0, made.stderr?.toString());
   await assert.rejects(convert(new File([await readFile(source)], "mute.mp4"), DEFAULT_RECIPE), /no audio track/);
+});
+
+test("compatible HDR and AV1 MP4s can bypass browser re-encoding", async () => {
+  for (const [name, videoOptions] of [
+    ["hdr", ["-c:v", "libx265", "-x265-params", "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+      "-tag:v", "hvc1", "-pix_fmt", "yuv420p10le", "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+      "-colorspace", "bt2020nc", "-movflags", "+write_colr"]],
+    ["av1", ["-c:v", "libaom-av1", "-cpu-used", "8", "-pix_fmt", "yuv420p"]],
+  ]) {
+    const source = path.join(dir, name + ".mp4");
+    const out = path.join(dir, name + "-patched.mp4");
+    const made = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=30:d=0.5",
+      "-f", "lavfi", "-i", "sine=sample_rate=48000:d=0.5", ...videoOptions, "-ac", "2", "-c:a", "aac", "-shortest", source]);
+    assert.equal(made.status, 0, made.stderr?.toString());
+    const result = await convert(new File([await readFile(source)], name + ".mp4"),
+      { ...DEFAULT_RECIPE, encode: { ...DEFAULT_RECIPE.encode, fps: 60 } });
+    assert.equal(result.info.reencoded, false);
+    assert.match(result.fallback, /kept your original video.*frame rate setting wasn't applied/);
+    if (name === "hdr") assert.match(result.fallback, /requires an SDR source/);
+    assert.deepEqual(result.checks.filter(c => !c.ok && !c.warn), []);
+    await writeFile(out, Buffer.from(await result.blob.arrayBuffer()));
+    const inspect = file => {
+      const read = spawnSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_packets", "-show_streams", "-show_data_hash", "sha256",
+        "-show_entries", "packet=data_hash:stream=codec_name,color_primaries,color_transfer,color_space,extradata_hash", "-of", "json", file]);
+      assert.equal(read.status, 0, read.stderr?.toString());
+      return JSON.parse(read.stdout);
+    };
+    const original = inspect(source);
+    assert.ok(original.packets[0].data_hash);
+    assert.equal(original.streams[0].codec_name, name === "hdr" ? "hevc" : "av1");
+    if (name === "hdr") assert.equal(original.streams[0].color_transfer, "smpte2084");
+    assert.deepEqual(inspect(out), original);
+  }
 });
 
 test("sources this machine can't re-encode keep their original video and still get patched", async () => {

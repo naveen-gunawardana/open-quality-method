@@ -267,6 +267,7 @@ export default function Converter({
           </button>
 
           </div>
+          <p className="fine">For the most reliable patch, use an SDR (Rec. 709) MP4 with H.264 video and AAC stereo audio.</p>
           <input
             ref={pickRef}
             type="file"
@@ -475,7 +476,13 @@ function RunCard({ run, showFile }: { run: Run; showFile: boolean }) {
         </div>
       )}
 
-      {run.status === "error" && run.error && <p role="status" className={run.error === "Stopped." ? "run-meta" : "modal-error"}>{run.error === "Stopped." ? "Patching stopped. You can start again." : [run.stage?.label, run.error].filter(Boolean).join(" — ")}</p>}
+      {run.status === "error" && run.error === "Stopped." && <p role="status" className="run-meta">Patching stopped. You can start again.</p>}
+      {run.status === "error" && run.error && run.error !== "Stopped." && (
+        <>
+          <p role="status" className="modal-error">{[run.stage?.label, run.error].filter(Boolean).join(" — ")}</p>
+          <p className="fine"><a href="/guides/browser-video-conversion-errors">Troubleshoot this patch</a></p>
+        </>
+      )}
 
       {run.status === "done" && run.result && run.url && (
         <>

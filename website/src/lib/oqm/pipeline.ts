@@ -79,6 +79,7 @@ const KEEPABLE = ["avc", "hevc"];
 
 /** This machine lacks a decoder or encoder; the file itself may still be fine to patch. */
 class CannotReencode extends OqmError {}
+class UnsupportedHdrReencode extends OqmError {}
 
 export type ConvertResult = {
   /** Set when this machine couldn't re-encode, so the original video was kept. */
@@ -113,12 +114,11 @@ async function probe(blob: Blob): Promise<Probe> {
       hasAudio: !!audio,
       channels: audio?.numberOfChannels ?? 0,
       mbps: stats.averageBitrate / 1e6,
-      hdr: ["pq", "hlg", "smpte2084", "arib-std-b67"].includes((await video.getColorSpace()).transfer ?? "")
-        || String((await video.getColorSpace()).primaries) === "bt2020",
+      hdr: await video.hasHighDynamicRange(),
     };
   } catch (error) {
     if (error instanceof OqmError) throw error;
-    throw new OqmError("This file couldn't be read as a video. Try an MP4 or MOV export.");
+    throw new OqmError("This file couldn't be read as a video. Check that it plays locally and is fully downloaded, then try a fresh SDR H.264 MP4 export with AAC stereo audio.");
   } finally {
     input.dispose();
   }
@@ -212,7 +212,7 @@ async function reencode(file: Blob, src: Probe, e: EncodeOptions, onStage: (s: S
 async function reencodeOnce(file: Blob, src: Probe, e: EncodeOptions, audioBps: number, onStage: (s: Stage) => void, signal?: AbortSignal, stereo = false) {
   const stage: Stage = { id: "encode", label: "Re-encoding", progress: null };
   onStage(stage);
-  if (src.hdr) throw new OqmError("HDR/wide-gamut re-encoding needs explicit colour conversion. Use an SDR master; test HDR separately.");
+  if (src.hdr) throw new UnsupportedHdrReencode("HDR/wide-gamut video needs an SDR export for re-encoding. Export in SDR (Rec. 709) with H.264 video and AAC stereo audio.");
   if (typeof VideoEncoder === "undefined") {
     throw new CannotReencode("This browser can't encode video. Use a recent Chrome, Edge or Safari, or turn off re-encode in the options.");
   }
@@ -326,15 +326,26 @@ export async function convert(
     } catch (error) {
       // Codec support differs by browser, OS and GPU. Patching doesn't need it, so keep the video instead of stopping.
       const machine = error instanceof CannotReencode || (!(error instanceof OqmError) && /decod|encod|codec/i.test(String(error)));
-      if (signal?.aborted || !silent || !machine || !KEEPABLE.includes(src.videoCodec)) throw error;
-      try {
-        base = await keepVideo(file, recipe.encode.audioKbps, onStage, signal);
-      } catch {
-        throw signal?.aborted ? new OqmError("Stopped.") : error;
+      if (signal?.aborted || !silent) throw error;
+      const hdr = error instanceof UnsupportedHdrReencode;
+      // Patch these files directly to preserve their video track metadata and encoded packets.
+      if (hdr || (machine && src.videoCodec === "av1")) {
+        if (!(await isPatchReady(file)) || (await isQuickTime(file))) {
+          if (hdr) throw error;
+          throw new CannotReencode("This browser couldn't re-encode the AV1 video. Export an SDR H.264 MP4 with AAC stereo audio, or try Chrome or Edge.");
+        }
+      } else {
+        if (!machine || !KEEPABLE.includes(src.videoCodec)) throw error;
+        try {
+          base = await keepVideo(file, recipe.encode.audioKbps, onStage, signal);
+        } catch {
+          throw signal?.aborted ? new OqmError("Stopped.") : error;
+        }
       }
       const e = recipe.encode, fps = targetFrameRate(src.fps, e.fps);
       const lost = [targetSize(src, e.size).width && "resolution", fps && Math.abs(fps - src.fps) > 0.01 && "frame rate"].filter(Boolean).join(" and ");
-      fallback = `This device couldn't re-encode this ${src.videoCodec === "hevc" ? "HEVC" : "H.264"} video, so OQM kept your original video and patched that.${lost ? ` Your ${lost} setting wasn't applied.` : ""}`;
+      const reason = hdr ? "Browser re-encoding requires an SDR source." : "This device couldn't re-encode your video.";
+      fallback = `${reason} OQM kept your original video and patched it.${lost ? ` Your ${lost} setting wasn't applied.` : ""}`;
     }
   } else if (silent && (await isQuickTime(file))) base = await keepVideo(file, recipe.encode.audioKbps, onStage, signal);
   else if (!(await isPatchReady(file))) base = await remux(file, onStage, signal);
