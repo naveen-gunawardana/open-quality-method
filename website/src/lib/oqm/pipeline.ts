@@ -96,29 +96,38 @@ const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
 
 type Probe = { videoCodec: string; width: number; height: number; fps: number; duration: number; codec: string; packets: number; hasAudio: boolean; channels: number; mbps: number; hdr: boolean };
 
+class UnreadableInput extends OqmError {}
+
+function videoSource(blob: Blob) {
+  // Android file providers can fail on streaming reads while bounded slices still work.
+  const android = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+  return new BlobSource(blob, { useStreamReader: !android });
+}
+
 async function probe(blob: Blob): Promise<Probe> {
-  const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+  const input = new Input({ source: videoSource(blob), formats: ALL_FORMATS });
   try {
     const video = await input.getPrimaryVideoTrack();
     if (!video) throw new OqmError("No video track found in this file.");
     const stats = await video.computePacketStats();
     const audio = await input.getPrimaryAudioTrack();
+    const videoCodec = await video.getCodec() ?? "unknown";
     return {
-      videoCodec: video.codec ?? "unknown",
-      width: video.displayWidth,
-      height: video.displayHeight,
+      videoCodec,
+      width: await video.getDisplayWidth(),
+      height: await video.getDisplayHeight(),
       fps: stats.averagePacketRate,
       duration: await video.computeDuration(),
-      codec: (await video.getCodecParameterString()) ?? video.codec ?? "unknown",
+      codec: (await video.getCodecParameterString()) ?? videoCodec,
       packets: stats.packetCount,
       hasAudio: !!audio,
-      channels: audio?.numberOfChannels ?? 0,
+      channels: audio ? await audio.getNumberOfChannels() : 0,
       mbps: stats.averageBitrate / 1e6,
       hdr: await video.hasHighDynamicRange(),
     };
   } catch (error) {
     if (error instanceof OqmError) throw error;
-    throw new OqmError("This file couldn't be read as a video. Check that it plays locally and is fully downloaded, then try a fresh SDR H.264 MP4 export with AAC stereo audio.");
+    throw new UnreadableInput("This file couldn't be read as a video. Save it to Downloads and select it again from Files. If that fails, export a fresh SDR H.264 MP4 with AAC stereo audio.");
   } finally {
     input.dispose();
   }
@@ -225,7 +234,7 @@ async function reencodeOnce(file: Blob, src: Probe, e: EncodeOptions, audioBps: 
   if (!(await canEncodeVideo(e.codec, { width, height, frameRate: fps, quality: videoQuality }))) {
     throw new CannotReencode(`This browser can't encode ${e.codec === "hevc" ? "H.265" : "H.264"} at ${width}x${height}, ${fps.toFixed(2)} fps with these settings. Try Max 1080p or a lower bitrate.`);
   }
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const input = new Input({ source: videoSource(file), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
   try {
     await prepareInputDecoders(input, onStage, signal);
@@ -261,7 +270,7 @@ async function reencodeOnce(file: Blob, src: Probe, e: EncodeOptions, audioBps: 
 async function remux(file: Blob, onStage: (s: Stage) => void, signal?: AbortSignal) {
   const stage: Stage = { id: "remux", label: "Repackaging", progress: null };
   onStage(stage);
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const input = new Input({ source: videoSource(file), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
   try {
     const conversion = await Conversion.init({ input, output, tracks: "primary", copy: { mode: "forced" }, showWarnings: false });
@@ -279,7 +288,7 @@ async function remux(file: Blob, onStage: (s: Stage) => void, signal?: AbortSign
 async function keepVideo(file: Blob, audioKbps: number, onStage: (s: Stage) => void, signal?: AbortSignal) {
   const stage: Stage = { id: "keep-original", label: "Keeping your original video", progress: null };
   onStage(stage);
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const input = new Input({ source: videoSource(file), formats: ALL_FORMATS });
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
   try {
     const video = await input.getPrimaryVideoTrack();
@@ -301,6 +310,23 @@ async function keepVideo(file: Blob, audioKbps: number, onStage: (s: Stage) => v
 /** QuickTime files describe audio in a way silent-tail can't read; repackaging them as MP4 fixes that. */
 const isQuickTime = async (file: Blob) => new TextDecoder().decode(await file.slice(4, 12).arrayBuffer()) === "ftypqt  ";
 
+async function audioTimeline(blob: Blob) {
+  const input = new Input({ source: videoSource(blob), formats: ALL_FORMATS });
+  try {
+    const audio = await input.getPrimaryAudioTrack();
+    const video = await input.getPrimaryVideoTrack();
+    if (!audio || !video) throw new OqmError("Missing audio or video during timing repair.");
+    const origin = await video.getFirstTimestamp();
+    return {
+      start: await audio.getFirstTimestamp() - origin,
+      end: await audio.computeDuration() - origin,
+      packets: (await audio.computePacketStats()).packetCount,
+    };
+  } finally {
+    input.dispose();
+  }
+}
+
 export async function convert(
   file: File,
   recipe: Recipe,
@@ -310,7 +336,24 @@ export async function convert(
 ): Promise<ConvertResult> {
   if (signal?.aborted) throw new OqmError("Stopped.");
   onStage({ id: "read", label: "Reading your video", progress: null });
-  const src = await probe(file);
+  let src: Probe;
+  try {
+    src = await probe(file);
+  } catch (error) {
+    if (signal?.aborted) throw new OqmError("Stopped.");
+    // A single sequential read avoids seeking through a remote file provider. Bound peak memory.
+    if (!(error instanceof UnreadableInput) || !file.size || file.size > 128 * 1024 ** 2) throw error;
+    onStage({ id: "read", label: "Retrying with a local copy", progress: null });
+    try {
+      const bytes = await file.arrayBuffer();
+      if (bytes.byteLength !== file.size) throw error;
+      file = new File([bytes], file.name, { type: file.type });
+    } catch {
+      throw error;
+    }
+    if (signal?.aborted) throw new OqmError("Stopped.");
+    src = await probe(file);
+  }
   if (signal?.aborted) throw new OqmError("Stopped.");
 
   onSource(src.videoCodec);
@@ -352,7 +395,36 @@ export async function convert(
   if (signal?.aborted) throw new OqmError("Stopped.");
 
   onStage({ id: "patch", label: "Applying the patch", progress: null });
-  const result = recipe.method === "silent-tail" ? await silentTail(base) : await patchVideo(base, recipe.patch);
+  let result;
+  try {
+    result = silent ? await silentTail(base) : await patchVideo(base, recipe.patch);
+  } catch (error) {
+    // Rebuild the sample tables once, without relaxing silent-tail's timing checks.
+    if (!silent || base !== file || signal?.aborted || !(error instanceof OqmError)
+      || !/^Silent-tail: (?:.*audio timing|.*audio duration|.*edit list|unsupported priming trim)/i.test(error.message)) throw error;
+    try {
+      const rebuilt = await remux(file, onStage, signal);
+      if (signal?.aborted) throw new OqmError("Stopped.");
+      const info = await probe(rebuilt);
+      if (info.packets !== src.packets || info.width !== src.width || info.height !== src.height
+        || info.codec !== src.codec || info.hdr !== src.hdr || !info.hasAudio
+        || Math.abs(info.duration - src.duration) > 1 / (src.fps || 30)) throw error;
+      const originalAudio = await audioTimeline(file);
+      const rebuiltAudio = await audioTimeline(rebuilt);
+      if (originalAudio.packets !== rebuiltAudio.packets
+        || Math.abs(originalAudio.start - rebuiltAudio.start) > 0.001
+        || Math.abs(originalAudio.end - rebuiltAudio.end) > 0.001) throw error;
+      if (signal?.aborted) throw new OqmError("Stopped.");
+      onStage({ id: "patch", label: "Retrying with rebuilt audio timing", progress: null });
+      result = await silentTail(rebuilt);
+      result.notes.push("OQM rebuilt the MP4 timing tables. Check audio sync before posting.");
+      base = rebuilt;
+    } catch {
+      if (signal?.aborted) throw new OqmError("Stopped.");
+      onStage({ id: "patch", label: "Checking audio timing", progress: null });
+      throw error;
+    }
+  }
   if (signal?.aborted) throw new OqmError("Stopped.");
 
   onStage({ id: "verify", label: "Checking the result", progress: null });

@@ -82,6 +82,14 @@ test("silent-tail patches a compatible MP4 without re-encoding", async () => {
   assert.equal(result.info.height, 568);
   assert.ok(Math.abs(result.info.fps - 60) < 0.01, String(result.info.fps));
   assert.equal(result.info.reencoded, false);
+  class SequentialFile extends File {
+    slice() { throw new Error("File provider cannot seek"); }
+  }
+  const stages = [];
+  const copied = await convert(new SequentialFile([await readFile(source)], "phone.mp4"),
+    { ...DEFAULT_RECIPE, encode: { ...DEFAULT_RECIPE.encode, reencode: false } }, stage => stages.push(stage.label));
+  assert.ok(stages.includes("Retrying with a local copy"));
+  assert.deepEqual(copied.checks.filter(c => !c.ok && !c.warn), []);
   assert.equal(DEFAULT_RECIPE.method, "silent-tail");
   assert.equal(DEFAULT_RECIPE.encode.reencode, true);
   assert.equal(DEFAULT_RECIPE.encode.codec, "avc");
@@ -116,7 +124,7 @@ test("compatible HDR and AV1 MP4s can bypass browser re-encoding", async () => {
     await writeFile(out, Buffer.from(await result.blob.arrayBuffer()));
     const inspect = file => {
       const read = spawnSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_packets", "-show_streams", "-show_data_hash", "sha256",
-        "-show_entries", "packet=data_hash:stream=codec_name,color_primaries,color_transfer,color_space,extradata_hash", "-of", "json", file]);
+        "-show_entries", "packet=data_hash:stream=codec_name,color_primaries,color_transfer,color_space,extradata_hash:stream_tags=", "-of", "json", file]);
       assert.equal(read.status, 0, read.stderr?.toString());
       return JSON.parse(read.stdout);
     };
@@ -125,6 +133,23 @@ test("compatible HDR and AV1 MP4s can bypass browser re-encoding", async () => {
     assert.equal(original.streams[0].codec_name, name === "hdr" ? "hevc" : "av1");
     if (name === "hdr") assert.equal(original.streams[0].color_transfer, "smpte2084");
     assert.deepEqual(inspect(out), original);
+    if (name === "hdr") {
+      // A stale duration in the audio media header disagrees with the actual packet timeline.
+      const stale = await readFile(source);
+      const audioHeader = stale.lastIndexOf("mdhd");
+      assert.ok(audioHeader > 0 && audioHeader < stale.indexOf("soun"));
+      stale.writeUInt32BE(96000, audioHeader + 20);
+      const repaired = await convert(new File([stale], "stale.mp4"), DEFAULT_RECIPE);
+      assert.ok(repaired.notes.some(note => note.includes("rebuilt")));
+      assert.deepEqual(repaired.checks.filter(c => !c.ok && !c.warn), []);
+      await writeFile(out, Buffer.from(await repaired.blob.arrayBuffer()));
+      assert.deepEqual(inspect(out), original);
+      const audio = file => spawnSync("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_packets",
+        "-show_data_hash", "sha256", "-show_entries", "packet=data_hash,pts_time", "-of", "json", file]);
+      const packets = JSON.parse(audio(source).stdout).packets;
+      assert.ok(packets.length > 10);
+      assert.deepEqual(JSON.parse(audio(out).stdout).packets.slice(0, packets.length), packets);
+    }
   }
 });
 
