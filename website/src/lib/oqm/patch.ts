@@ -182,6 +182,20 @@ function sampleEntryType(trak: Box): string {
   return fourcc(stsd.payload, 12);
 }
 
+/** The MP4 muxer writes colr, but cannot round-trip these additional HDR boxes. */
+export async function checkHdrRemux(file: Blob) {
+  const moov = (await readTopLevel(file)).find(box => box.type === "moov");
+  if (!moov || moov.size > MAX_MOOV_BYTES) throw new OqmError("Unable to check HDR metadata.");
+  const bytes = new Uint8Array(await file.slice(moov.start, moov.start + moov.size).arrayBuffer());
+  const video = parseBoxes(bytes)[0]?.findAll("trak").find(t => handlerType(t) === "vide");
+  const stsd = video?.find("mdia", "minf", "stbl", "stsd")?.payload;
+  // FullBox header and entry count (8), then one VisualSampleEntry (86 including header).
+  if (!stsd || stsd.length < 94 || view(stsd).getUint32(4) !== 1 ||
+    parseBoxes(stsd, 94).some(b => ["dvcC", "dvvC", "dvwC", "mdcv", "clli"].includes(b.type))) {
+    throw new OqmError("OQM can't preserve this MOV's extra HDR metadata. Use a compatible MP4 or a colour-converted SDR export.");
+  }
+}
+
 function trackIdOffset(tkhd: Box) {
   return tkhd.payload[0] === 0 ? 12 : 20;
 }

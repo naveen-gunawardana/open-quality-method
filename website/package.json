@@ -12,6 +12,7 @@
     "seo:check": "node scripts/seo-check.mjs"
   },
   "dependencies": {
+    "@mediabunny/aac-encoder": "^1.65.2",
     "@mediabunny/prores": "^1.65.2",
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",

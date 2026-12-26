@@ -11,9 +11,10 @@ import {
   Mp4OutputFormat,
   Output,
   Quality,
+  canEncodeAudio,
   canEncodeVideo,
 } from "mediabunny";
-import { DEFAULT_PATCH, OqmError, isPatchReady, patchVideo, type Check, type PatchOptions } from "./patch";
+import { DEFAULT_PATCH, OqmError, checkHdrRemux, isPatchReady, patchVideo, type Check, type PatchOptions } from "./patch";
 
 import { silentTail } from "./silentTail";
 
@@ -94,7 +95,7 @@ export type ConvertResult = {
 
 const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
 
-type Probe = { videoCodec: string; width: number; height: number; fps: number; duration: number; codec: string; packets: number; hasAudio: boolean; channels: number; mbps: number; hdr: boolean };
+type Probe = { videoCodec: string; width: number; height: number; fps: number; duration: number; codec: string; packets: number; hasAudio: boolean; channels: number; mbps: number; hdr: boolean; color: VideoColorSpaceInit };
 
 class UnreadableInput extends OqmError {}
 
@@ -124,6 +125,7 @@ async function probe(blob: Blob): Promise<Probe> {
       channels: audio ? await audio.getNumberOfChannels() : 0,
       mbps: stats.averageBitrate / 1e6,
       hdr: await video.hasHighDynamicRange(),
+      color: await video.getColorSpace(),
     };
   } catch (error) {
     if (error instanceof OqmError) throw error;
@@ -208,6 +210,21 @@ async function runConversion(conversion: Conversion, onStage: (s: Stage) => void
 /** Chrome's AAC encoder fails intermittently above ~160 kbps per channel (mono at 320 kbps errors out), so cap it. */
 const audioBitrate = (kbps: number, channels: number) => Math.min(kbps, 160 * Math.max(1, Math.min(channels, 2))) * 1000;
 
+// Windows can expose AAC at 192 kbps while rejecting both 320 and 256.
+// Probe the actual target before Conversion.init discards the audio track.
+let softwareAac: Promise<void> | undefined;
+async function prepareAac(bitrate: number, numberOfChannels: number, onStage: (s: Stage) => void) {
+  if (await canEncodeAudio("aac", { bitrate, numberOfChannels, sampleRate: 48000 })) return;
+  onStage({ id: "encode", label: "Loading local AAC encoder", progress: null });
+  softwareAac ??= import("@mediabunny/aac-encoder")
+    .then(({ registerAacEncoder }) => { registerAacEncoder(); })
+    .catch(() => {
+      softwareAac = undefined;
+      throw new OqmError("Local AAC support couldn't load. Check your connection and retry, or select 192 kbps.");
+    });
+  await softwareAac;
+}
+
 async function reencode(file: Blob, src: Probe, e: EncodeOptions, onStage: (s: Stage) => void, signal?: AbortSignal, stereo = false) {
   try {
     return await reencodeOnce(file, src, e, audioBitrate(e.audioKbps, stereo ? 2 : src.channels), onStage, signal, stereo);
@@ -238,6 +255,7 @@ async function reencodeOnce(file: Blob, src: Probe, e: EncodeOptions, audioBps: 
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: "in-memory" }), target: new BufferTarget() });
   try {
     await prepareInputDecoders(input, onStage, signal);
+    if (src.hasAudio) await prepareAac(audioBps, stereo ? 2 : src.channels, onStage);
     onStage(stage);
     const conversion = await Conversion.init({
       input,
@@ -294,6 +312,10 @@ async function keepVideo(file: Blob, audioKbps: number, onStage: (s: Stage) => v
     const video = await input.getPrimaryVideoTrack();
     const audio = await input.getPrimaryAudioTrack();
     const ready = (await audio?.getCodecParameterString()) === "mp4a.40.2" && audio?.numberOfChannels === 2;
+    if (audio && !ready) {
+      await prepareAac(audioBitrate(audioKbps, 2), 2, onStage);
+      onStage(stage);
+    }
     const conversion = await Conversion.init({
       input, output, tracks: "primary", showWarnings: false, tags: () => ({}),
       copy: { mode: "preferred", shiftTolerance: Infinity },
@@ -363,6 +385,7 @@ export async function convert(
   let base: Blob = file;
   let fallback: string | undefined;
   const silent = recipe.method === "silent-tail";
+  if (silent && src.hdr && await isQuickTime(file)) await checkHdrRemux(file);
   if (recipe.encode.reencode) {
     try {
       base = await reencode(file, src, recipe.encode, onStage, signal, silent);
@@ -371,17 +394,19 @@ export async function convert(
       const machine = error instanceof CannotReencode || (!(error instanceof OqmError) && /decod|encod|codec/i.test(String(error)));
       if (signal?.aborted || !silent) throw error;
       const hdr = error instanceof UnsupportedHdrReencode;
-      // Patch these files directly to preserve their video track metadata and encoded packets.
-      if (hdr || (machine && src.videoCodec === "av1")) {
-        if (!(await isPatchReady(file)) || (await isQuickTime(file))) {
+      // Prefer the original HDR sample description. QuickTime needs MP4 audio tables.
+      const quickTime = await isQuickTime(file);
+      if ((hdr && !quickTime) || (machine && src.videoCodec === "av1")) {
+        if (quickTime || !(await isPatchReady(file))) {
           if (hdr) throw error;
           throw new CannotReencode("This browser couldn't re-encode the AV1 video. Export an SDR H.264 MP4 with AAC stereo audio, or try Chrome or Edge.");
         }
       } else {
-        if (!machine || !KEEPABLE.includes(src.videoCodec)) throw error;
+        if ((!hdr && !machine) || !KEEPABLE.includes(src.videoCodec)) throw error;
         try {
           base = await keepVideo(file, recipe.encode.audioKbps, onStage, signal);
-        } catch {
+        } catch (cause) {
+          if (!signal?.aborted && (hdr || cause instanceof OqmError)) throw cause;
           throw signal?.aborted ? new OqmError("Stopped.") : error;
         }
       }
@@ -430,6 +455,13 @@ export async function convert(
   onStage({ id: "verify", label: "Checking the result", progress: null });
   const before = base === file ? src : await probe(base);
   const after = await probe(result.blob);
+  if (src.hdr && base !== file) {
+    const fields = ["primaries", "transfer", "matrix", "fullRange"] as const;
+    if (!after.hdr || after.codec !== src.codec || after.packets !== src.packets ||
+      fields.some(key => src.color[key] != null && src.color[key] !== after.color[key])) {
+      throw new OqmError("OQM couldn't preserve the original HDR video and colour information. Export a colour-converted SDR master.");
+    }
+  }
   if (signal?.aborted) throw new OqmError("Stopped.");
   const frame = before.fps ? 1 / before.fps : 0.05;
   const checks: Check[] = [

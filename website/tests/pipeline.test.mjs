@@ -134,6 +134,31 @@ test("compatible HDR and AV1 MP4s can bypass browser re-encoding", async () => {
     if (name === "hdr") assert.equal(original.streams[0].color_transfer, "smpte2084");
     assert.deepEqual(inspect(out), original);
     if (name === "hdr") {
+      for (const codec of ["aac", "pcm_s24le"]) {
+        const mov = path.join(dir, codec + ".mov");
+        const mux = spawnSync("ffmpeg", ["-v", "error", "-i", source, "-c:v", "copy", "-c:a", codec === "aac" ? "copy" : codec, mov]);
+        assert.equal(mux.status, 0, mux.stderr?.toString());
+        const extra = await readFile(mov);
+        const aspect = extra.indexOf("pasp");
+        assert.ok(aspect > 0);
+        extra.write("clli", aspect);
+        await assert.rejects(convert(new File([extra], "extra.mov"), DEFAULT_RECIPE), /extra HDR metadata/);
+        const stages = [];
+        const patched = await convert(new File([await readFile(mov)], "hdr.mov"), DEFAULT_RECIPE, s => stages.push(s.label));
+        assert.equal(stages.includes("Loading local AAC encoder"), codec !== "aac");
+        assert.equal(patched.info.reencoded, false);
+        assert.deepEqual(patched.checks.filter(c => !c.ok && !c.warn), []);
+        await writeFile(out, Buffer.from(await patched.blob.arrayBuffer()));
+        assert.deepEqual(inspect(out), inspect(mov));
+        // Decode without resampling: the pinned recipe switches layouts in the first track's last eight packets.
+        const decode = spawnSync("ffprobe", ["-v", "error", "-select_streams", "a", "-count_frames",
+          "-show_entries", "stream=codec_name,channels,nb_read_frames", "-of", "json", out]);
+        assert.equal(decode.status, 0, decode.stderr?.toString());
+        assert.equal(decode.stderr.toString(), "");
+        const tracks = JSON.parse(decode.stdout).streams;
+        assert.equal(tracks.length, 2);
+        assert.ok(tracks.every(t => t.codec_name === "aac" && t.channels === 2 && Number(t.nb_read_frames) > 23));
+      }
       // A stale duration in the audio media header disagrees with the actual packet timeline.
       const stale = await readFile(source);
       const audioHeader = stale.lastIndexOf("mdhd");
@@ -144,11 +169,13 @@ test("compatible HDR and AV1 MP4s can bypass browser re-encoding", async () => {
       assert.deepEqual(repaired.checks.filter(c => !c.ok && !c.warn), []);
       await writeFile(out, Buffer.from(await repaired.blob.arrayBuffer()));
       assert.deepEqual(inspect(out), original);
-      const audio = file => spawnSync("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_packets",
-        "-show_data_hash", "sha256", "-show_entries", "packet=data_hash,pts_time", "-of", "json", file]);
-      const packets = JSON.parse(audio(source).stdout).packets;
+      // ffprobe 9 reports discard padding on the last packet only while it is terminal.
+      const audio = file => JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_packets",
+        "-show_data_hash", "sha256", "-show_entries", "packet=data_hash,pts_time", "-of", "json", file]).stdout)
+        .packets.map(({ data_hash, pts_time }) => ({ data_hash, pts_time }));
+      const packets = audio(source);
       assert.ok(packets.length > 10);
-      assert.deepEqual(JSON.parse(audio(out).stdout).packets.slice(0, packets.length), packets);
+      assert.deepEqual(audio(out).slice(0, packets.length), packets);
     }
   }
 });
