@@ -7,6 +7,8 @@ import {
   BlobSource,
   BufferTarget,
   Conversion,
+  EncodedAudioPacketSource,
+  EncodedPacket,
   Input,
   Mp4OutputFormat,
   Output,
@@ -14,7 +16,7 @@ import {
   canEncodeAudio,
   canEncodeVideo,
 } from "mediabunny";
-import { DEFAULT_PATCH, OqmError, isPatchReady, patchVideo, type Check, type PatchOptions } from "./patch";
+import { DEFAULT_PATCH, OqmError, confirmVideoOnly, isPatchReady, patchVideo, type Check, type PatchOptions } from "./patch";
 
 import { silentTail } from "./silentTail";
 
@@ -86,6 +88,7 @@ export type ConvertResult = {
   /** Set when this machine couldn't re-encode, so the original video was kept. */
   fallback?: string;
   alphaWarning?: string;
+  generatedSilence?: boolean;
   blob: Blob;
   checks: Check[];
   applied: string[];
@@ -113,13 +116,16 @@ async function probe(blob: Blob): Promise<Probe> {
     if (!video) throw new OqmError("No video track found in this file.");
     const stats = await video.computePacketStats();
     const audio = await input.getPrimaryAudioTrack();
+    if (!audio && (await input.getAudioTracks()).length) throw new OqmError("Unable to select the existing audio. Export with stereo AAC audio.");
     const videoCodec = await video.getCodec() ?? "unknown";
     return {
       videoCodec,
       width: await video.getDisplayWidth(),
       height: await video.getDisplayHeight(),
       fps: stats.averagePacketRate,
-      duration: await video.computeDuration(),
+      // Conversion rebases the first presented track to zero. An empty leading
+      // edit on a video-only export must not become extra silence at the end.
+      duration: await video.computeDuration() - (audio ? 0 : Math.max(0, await video.getFirstTimestamp())),
       codec: (await video.getCodecParameterString()) ?? videoCodec,
       packets: stats.packetCount,
       hasAudio: !!audio,
@@ -189,7 +195,22 @@ export async function prepareInputDecoders(input: Input, onStage: (s: Stage) => 
   }
 }
 
-async function runConversion(conversion: Conversion, onStage: (s: Stage) => void, stage: Stage, signal?: AbortSignal) {
+// One complete AAC-LC stereo silence access unit, 1024 samples at 48 kHz.
+// No encoder, decoded PCM allocation, or additional video pass is needed.
+async function writeSilence(source: EncodedAudioPacketSource, duration: number, signal?: AbortSignal) {
+  const rate = 48000;
+  const frame = Uint8Array.of(0x21, 0x10, 0, 0, 0, 0x1c);
+  const decoderConfig = { codec: "mp4a.40.2", numberOfChannels: 2, sampleRate: rate, description: Uint8Array.of(0x11, 0x90) };
+  const samples = Math.ceil(duration * rate);
+  for (let i = 0; i < samples; i += 1024) {
+    if (signal?.aborted) throw new OqmError("Stopped.");
+    await source.add(new EncodedPacket(frame, "key", i / rate, Math.min(1024, samples - i) / rate),
+      i === 0 ? { decoderConfig } : undefined);
+  }
+  source.close();
+}
+
+async function runConversion(conversion: Conversion, onStage: (s: Stage) => void, stage: Stage, signal?: AbortSignal, silenceDuration?: number) {
   if (signal?.aborted) {
     await conversion.cancel();
     throw new OqmError("Stopped.");
@@ -203,7 +224,20 @@ async function runConversion(conversion: Conversion, onStage: (s: Stage) => void
   signal?.addEventListener("abort", abort);
   conversion.onProgress = (p) => onStage({ ...stage, progress: p });
   try {
-    await conversion.execute();
+    if (silenceDuration !== undefined) {
+      const output = conversion.output;
+      const silence = new EncodedAudioPacketSource("aac");
+      output.addAudioTrack(silence);
+      try {
+        await output.start();
+        await Promise.all([conversion.execute(), writeSilence(silence, silenceDuration, signal)]);
+        if (signal?.aborted) throw new OqmError("Stopped.");
+        await output.finalize();
+      } catch (error) {
+        await Promise.allSettled([conversion.cancel(), output.cancel()]);
+        throw error;
+      }
+    } else await conversion.execute();
     if (signal?.aborted) throw new OqmError("Stopped.");
   } finally {
     signal?.removeEventListener("abort", abort);
@@ -278,9 +312,9 @@ async function reencodeOnce(file: Blob, src: Probe, e: EncodeOptions, audioBps: 
       },
       audio: { codec: "aac", bitrate: audioBps, sampleRate: 48000, ...(stereo ? { numberOfChannels: 2 } : {}), forceTranscode: true },
       // The desktop app strips metadata on export (-map_metadata -1).
-      tags: () => ({}),
+      ...(stereo && !src.hasAudio ? { composable: true } : { tags: () => ({}) }),
     });
-    await runConversion(conversion, onStage, stage, signal);
+    await runConversion(conversion, onStage, stage, signal, stereo && !src.hasAudio ? src.duration : undefined);
   } finally {
     input.dispose();
   }
@@ -306,7 +340,7 @@ async function remux(file: Blob, onStage: (s: Stage) => void, signal?: AbortSign
 }
 
 /** Keep the encoded video; keep AAC-LC stereo audio too, and convert any other audio to it. No video decoder needed. */
-async function keepVideo(file: Blob, audioKbps: number, onStage: (s: Stage) => void, signal?: AbortSignal) {
+async function keepVideo(file: Blob, audioKbps: number, onStage: (s: Stage) => void, signal?: AbortSignal, silenceDuration?: number) {
   const stage: Stage = { id: "keep-original", label: "Keeping your original video", progress: null };
   onStage(stage);
   const input = new Input({ source: videoSource(file), formats: ALL_FORMATS });
@@ -316,16 +350,18 @@ async function keepVideo(file: Blob, audioKbps: number, onStage: (s: Stage) => v
     const audio = await input.getPrimaryAudioTrack();
     const ready = (await audio?.getCodecParameterString()) === "mp4a.40.2" && audio?.numberOfChannels === 2;
     if (audio && !ready) {
+      if (!(await audio.canDecode())) throw new CannotReencode("This file has an audio track that can't be decoded. Export it with stereo AAC audio.");
       await prepareAac(audioBitrate(audioKbps, 2), 2, onStage);
       onStage(stage);
     }
     const conversion = await Conversion.init({
-      input, output, tracks: "primary", showWarnings: false, tags: () => ({}),
+      input, output, tracks: "primary", showWarnings: false,
+      ...(silenceDuration !== undefined ? { composable: true } : { tags: () => ({}) }),
       copy: { mode: "preferred", shiftTolerance: Infinity },
       video: { codec: video?.codec ?? undefined },
       audio: ready ? { codec: "aac" } : { codec: "aac", bitrate: audioBitrate(audioKbps, 2), sampleRate: 48000, numberOfChannels: 2, forceTranscode: true },
     });
-    await runConversion(conversion, onStage, stage, signal);
+    await runConversion(conversion, onStage, stage, signal, silenceDuration);
   } finally {
     input.dispose();
   }
@@ -382,8 +418,14 @@ export async function convert(
   if (signal?.aborted) throw new OqmError("Stopped.");
 
   onSource(src.videoCodec);
-  // Say so before a long encode; silent-tail has nothing to extend.
-  if (recipe.method === "silent-tail" && !src.hasAudio) throw new OqmError("This video has no audio track, and silent-tail needs one. Add any audio (silence works) in your editor and export again.");
+  const generatedSilence = recipe.method === "silent-tail" && !src.hasAudio;
+  if (generatedSilence) {
+    if (!Number.isFinite(src.duration) || src.duration <= 0 || src.duration > 24 * 3600 || !(await confirmVideoOnly(file))) {
+      throw new OqmError("Couldn't confirm a video-only MOV or MP4 with valid timing. Export with stereo AAC audio.");
+    }
+    onStage({ id: "read", label: "Video only — adding a silent AAC track", progress: null });
+  }
+  const silenceDuration = generatedSilence ? src.duration : undefined;
 
   let base: Blob = file;
   let fallback: string | undefined;
@@ -415,7 +457,7 @@ export async function convert(
       } else {
         if ((!hdr && !machine) || !KEEPABLE.includes(src.videoCodec)) throw error;
         try {
-          base = await keepVideo(file, recipe.encode.audioKbps, onStage, signal);
+          base = await keepVideo(file, recipe.encode.audioKbps, onStage, signal, silenceDuration);
         } catch (cause) {
           if (!signal?.aborted && (hdr || cause instanceof OqmError)) throw cause;
           throw signal?.aborted ? new OqmError("Stopped.") : error;
@@ -426,7 +468,7 @@ export async function convert(
       const reason = hdr ? "Browser re-encoding requires an SDR source." : "This device couldn't re-encode your video.";
       fallback = `${reason} OQM kept your original video and patched it.${lost ? ` Your ${lost} setting wasn't applied.` : ""}`;
     }
-  } else if (silent && (needsAudio || await isQuickTime(file))) base = await keepVideo(file, recipe.encode.audioKbps, onStage, signal);
+  } else if (silent && (generatedSilence || needsAudio || await isQuickTime(file))) base = await keepVideo(file, recipe.encode.audioKbps, onStage, signal, silenceDuration);
   else if (!(await isPatchReady(file))) base = await remux(file, onStage, signal);
   if (signal?.aborted) throw new OqmError("Stopped.");
 
@@ -489,11 +531,15 @@ export async function convert(
   if (recipe.method !== "silent-tail" && recipe.patch.enabled.includes("decoy-audio") && !before.hasAudio) {
     checks.push({ name: "Decoy audio track", ok: false, warn: true, detail: "skipped: the video has no audio" });
   }
-  checks.push({ name: "Audio track preserved", ok: after.hasAudio === before.hasAudio, detail: before.hasAudio ? "audio present" : "source has no audio" });
+  if (generatedSilence) {
+    if (!before.audioReady || !after.audioReady) throw new OqmError("Could not verify the generated silent AAC track.");
+    checks.push({ name: "Silent audio generated", ok: true, detail: "Video-only source, added 48 kHz stereo AAC silence." });
+  } else checks.push({ name: "Audio track preserved", ok: after.hasAudio === before.hasAudio, detail: before.hasAudio ? "audio present" : "source has no audio" });
   return {
     ...result,
     fallback,
     alphaWarning,
+    generatedSilence,
     checks,
     info: {
       width: after.width,

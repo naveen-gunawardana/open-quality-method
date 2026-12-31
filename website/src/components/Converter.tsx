@@ -446,7 +446,12 @@ export default function Converter({
           {runs.length > 0 && (
             <ul className="runs">
               {runs.map((run) => (
-                <RunCard key={run.id} run={run} showFile={files.length > 1} />
+                <RunCard key={run.id} run={run} showFile={files.length > 1} onRemove={() => {
+                  if (run.url) URL.revokeObjectURL(run.url);
+                  counted.current.delete(run.id);
+                  runsRef.current = runsRef.current.filter(r => r.id !== run.id);
+                  setRuns(runsRef.current);
+                }} />
               ))}
             </ul>
           )}
@@ -456,7 +461,7 @@ export default function Converter({
   );
 }
 
-function RunCard({ run, showFile }: { run: Run; showFile: boolean }) {
+function RunCard({ run, showFile, onRemove }: { run: Run; showFile: boolean; onRemove: () => void }) {
   const outName = `${stem(run.file.name)}_oqm-silent-tail.mp4`;
   const hard = run.result?.checks.filter((c) => !c.ok && !c.warn) ?? [];
   return (
@@ -465,6 +470,8 @@ function RunCard({ run, showFile }: { run: Run; showFile: boolean }) {
         <b>Silent-tail</b>
         {showFile && <span className="run-file">{run.file.name}</span>}
         {run.status === "queued" && <span className="run-tag">waiting</span>}
+        {(run.status === "done" || run.status === "error") &&
+          <button type="button" className="btn btn-ghost" title="Free browser memory. Saved files are unaffected." onClick={onRemove}>Remove result</button>}
       </div>
 
       {run.status === "running" && (
@@ -494,6 +501,7 @@ function RunCard({ run, showFile }: { run: Run; showFile: boolean }) {
           </div>
           {run.result.fallback && <p className="run-meta" role="status">{run.result.fallback}</p>}
           {run.result.alphaWarning && <p className="run-meta" role="status">{run.result.alphaWarning}</p>}
+          {run.result.generatedSilence && <p className="run-meta" role="status">Your video had no audio track. OQM added silent stereo AAC for the patch.</p>}
           <div className="run-row">
             <a className="sun-action" href={run.url} download={outName} onClick={() => trackConversion(run, "downloaded", presetFor(run.recipe))}>
               Download MP4

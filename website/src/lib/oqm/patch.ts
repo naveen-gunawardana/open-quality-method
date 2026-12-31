@@ -446,10 +446,22 @@ export async function readTopLevel(file: Blob): Promise<TopLevel[]> {
   return boxes;
 }
 
-/**
- * Can this file be patched as-is (no remux first)? True for a plain MP4/MOV with one index, one media block, and
- * at most one video and one audio track, which is what most editors export.
- */
+/** Cross-check the container before synthesizing audio. A missing primary
+ * track can also mean that the demuxer skipped an unknown audio format. */
+export async function confirmVideoOnly(file: Blob) {
+  const top = await readTopLevel(file);
+  const indexes = top.filter(b => b.type === "moov");
+  const last = top.at(-1);
+  if (!last || last.start + last.size !== file.size || indexes.length !== 1 || indexes[0].size > 32 * 1024 ** 2) return false;
+  const { start, size } = indexes[0];
+  const bytes = new Uint8Array(await file.slice(start, start + size).arrayBuffer());
+  const root = parseBoxes(bytes)[0];
+  if (!root || root.serialize().length !== size) return false;
+  const kinds = root.findAll("trak").map(handlerType);
+  return kinds.includes("vide") && kinds.every(k => ["vide", "tmcd", "meta", "mdta", "text", "sbtl"].includes(k));
+}
+
+/** Can this file be patched as-is without remuxing? */
 export async function isPatchReady(file: Blob): Promise<boolean> {
   const top = await readTopLevel(file);
   const moov = top.filter((b) => b.type === "moov");

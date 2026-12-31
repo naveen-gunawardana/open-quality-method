@@ -96,11 +96,48 @@ test("silent-tail patches a compatible MP4 without re-encoding", async () => {
   assert.deepEqual(DEFAULT_RECIPE.patch.enabled, []);
 });
 
-test("a video without audio is refused before encoding with a clear message", async () => {
-  const source = path.join(dir, "mute.mp4");
-  const made = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=30:d=0.2", "-c:v", "libx264", "-pix_fmt", "yuv420p", source]);
-  assert.equal(made.status, 0, made.stderr?.toString());
-  await assert.rejects(convert(new File([await readFile(source)], "mute.mp4"), DEFAULT_RECIPE), /no audio track/);
+test("video-only MP4 and delayed MOV keep video and add verified silent stereo AAC", async () => {
+  for (const ext of ["mp4", "mov"]) {
+    const source = path.join(dir, "mute." + ext), out = source + ".patched.mp4";
+    const made = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=30:d=1",
+      "-c:v", "libx264", "-output_ts_offset", ext === "mov" ? "0.75" : "0", source]);
+    assert.equal(made.status, 0, made.stderr?.toString());
+    const result = await convert(new File([await readFile(source)], "mute." + ext),
+      { ...DEFAULT_RECIPE, encode: { ...DEFAULT_RECIPE.encode, reencode: ext === "mp4" } });
+    assert.equal(result.generatedSilence, true);
+    assert.equal(result.info.reencoded, false);
+    assert.deepEqual(result.checks.filter(c => !c.ok && !c.warn), []);
+    await writeFile(out, Buffer.from(await result.blob.arrayBuffer()));
+    const hash = f => spawnSync("ffmpeg", ["-v", "error", "-i", f, "-map", "0:v", "-c", "copy", "-f", "hash", "-"]).stdout.toString();
+    assert.match(hash(source), /^SHA256=/);
+    assert.equal(hash(out), hash(source));
+    const tracks = JSON.parse(spawnSync("ffprobe", ["-v", "error", "-select_streams", "a", "-show_streams", "-of", "json", out]).stdout).streams;
+    assert.equal(tracks.length, 2);
+    for (const track of tracks) {
+      assert.equal(track.codec_name, "aac");
+      assert.equal(track.channels, 2);
+      assert.equal(track.sample_rate, "48000");
+      assert.ok(Math.abs(Number(track.duration) - (1 + 17 * 1024 / 48000)) < 0.001);
+      const pcm = spawnSync("ffmpeg", ["-v", "error", "-xerror", "-i", out, "-map", "0:" + track.index,
+        "-af", "channelmap=map=0|1:channel_layout=stereo", "-f", "s16le", "-"]);
+      assert.equal(pcm.status, 0, pcm.stderr.toString());
+      assert.ok(pcm.stdout.length >= 48000 * 4 && pcm.stdout.every(byte => byte === 0));
+    }
+  }
+});
+
+test("an unrecognized audio sample entry never triggers generated silence", async () => {
+  const source = path.join(dir, "unknown.mov");
+  const made = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=30:d=1",
+    "-f", "lavfi", "-i", "sine=d=1", "-c:v", "libx264", "-c:a", "pcm_s16le", source]);
+  assert.equal(made.status, 0, made.stderr.toString());
+  const bytes = await readFile(source);
+  const at = bytes.lastIndexOf("sowt");
+  assert.ok(at > 0);
+  bytes.write("zzzz", at);
+  const stages = [];
+  await assert.rejects(convert(new File([bytes], "unknown.mov"), DEFAULT_RECIPE, stage => stages.push(stage.label)), /audio|codec/i);
+  assert.ok(!stages.some(s => s.includes("adding a silent")));
 });
 
 test("compatible HDR and AV1 MP4s can bypass browser re-encoding", async () => {
