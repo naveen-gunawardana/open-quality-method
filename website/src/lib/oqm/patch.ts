@@ -183,17 +183,36 @@ function sampleEntryType(trak: Box): string {
 }
 
 /** The MP4 muxer writes colr, but cannot round-trip these additional HDR boxes. */
-export async function checkHdrRemux(file: Blob) {
+export async function restoreHdrMetadata(file: Blob, target: Box) {
   const moov = (await readTopLevel(file)).find(box => box.type === "moov");
   if (!moov || moov.size > MAX_MOOV_BYTES) throw new OqmError("Unable to check HDR metadata.");
   const bytes = new Uint8Array(await file.slice(moov.start, moov.start + moov.size).arrayBuffer());
-  const video = parseBoxes(bytes)[0]?.findAll("trak").find(t => handlerType(t) === "vide");
-  const stsd = video?.find("mdia", "minf", "stbl", "stsd")?.payload;
+  const videos = parseBoxes(bytes)[0]?.findAll("trak").filter(t => handlerType(t) === "vide");
+  const stsd = videos?.[0]?.find("mdia", "minf", "stbl", "stsd")?.payload;
   // FullBox header and entry count (8), then one VisualSampleEntry (86 including header).
-  if (!stsd || stsd.length < 94 || view(stsd).getUint32(4) !== 1 ||
-    parseBoxes(stsd, 94).some(b => ["dvcC", "dvvC", "dvwC", "mdcv", "clli"].includes(b.type))) {
-    throw new OqmError("OQM can't preserve this MOV's extra HDR metadata. Use a compatible MP4 or a colour-converted SDR export.");
-  }
+  const fail = () => new OqmError("OQM can't safely preserve this video's extra HDR metadata. Use a compatible MP4 or a colour-converted SDR export.");
+  const extensions = (p: Uint8Array) => {
+    if (p.length < 94 || view(p).getUint32(4) !== 1 || view(p).getUint32(8) !== p.length - 8) throw fail();
+    const boxes = parseBoxes(p, 94);
+    const end = boxes.at(-1)?.payload;
+    if (!end || end.byteOffset + end.length !== p.byteOffset + p.length) throw fail();
+    return boxes;
+  };
+  if (!stsd || videos.length !== 1) throw fail();
+  const original = extensions(stsd);
+  const extra = original.filter(b => ["dvcC", "dvvC", "dvwC", "mdcv", "clli"].includes(b.type));
+  if (!extra.length) return;
+  const output = extensions(target.payload);
+  const config = original.find(b => ["avcC", "hvcC"].includes(b.type));
+  const copied = output.find(b => b.type === config?.type);
+  if (!config || !copied || config.payload.length !== copied.payload.length ||
+      !config.payload.every((v, i) => copied.payload[i] === v) ||
+      fourcc(stsd, 12) !== fourcc(target.payload, 12) ||
+      extra.some(b => output.some(o => o.type === b.type) ||
+        (b.type === "clli" && b.payload.length !== 4) ||
+        (b.type === "mdcv" && b.payload.length !== 24))) throw fail();
+  target.payload = concat([target.payload, ...extra.map(b => b.serialize())]);
+  view(target.payload).setUint32(8, target.payload.length - 8);
 }
 
 function trackIdOffset(tkhd: Box) {

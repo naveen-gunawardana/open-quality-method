@@ -142,10 +142,27 @@ test("compatible HDR and AV1 MP4s can bypass browser re-encoding", async () => {
         const aspect = extra.indexOf("pasp");
         assert.ok(aspect > 0);
         extra.write("clli", aspect);
+
+        // Add a valid content-light box to the trailing moov without shifting media offsets.
+        const bytes = await readFile(mov);
+        const light = Buffer.from("0000000c636c6c6903e80190", "hex");
+        assert.ok(bytes.indexOf("moov") > bytes.indexOf("mdat"));
+        for (const type of ["moov", "trak", "mdia", "minf", "stbl", "stsd", "hvc1"]) {
+          const at = bytes.indexOf(type, bytes.indexOf("moov")) - 4;
+          assert.ok(at > 0);
+          bytes.writeUInt32BE(bytes.readUInt32BE(at) + light.length, at);
+        }
+        const withLight = new File([bytes.subarray(0, aspect - 4), light, bytes.subarray(aspect - 4)], "light.mov");
+        const loading = [];
+        const preserved = await convert(withLight, DEFAULT_RECIPE, s => loading.push(s.label));
         await assert.rejects(convert(new File([extra], "extra.mov"), DEFAULT_RECIPE), /extra HDR metadata/);
+        assert.equal(loading.includes("Loading local AAC encoder"), codec !== "aac");
+        await writeFile(out, Buffer.from(await preserved.blob.arrayBuffer()));
+        assert.ok((await readFile(out)).includes(light));
+        assert.deepEqual(inspect(out).packets, inspect(mov).packets);
         const stages = [];
         const patched = await convert(new File([await readFile(mov)], "hdr.mov"), DEFAULT_RECIPE, s => stages.push(s.label));
-        assert.equal(stages.includes("Loading local AAC encoder"), codec !== "aac");
+        assert.ok(!stages.includes("Loading local AAC encoder"));
         assert.equal(patched.info.reencoded, false);
         assert.deepEqual(patched.checks.filter(c => !c.ok && !c.warn), []);
         await writeFile(out, Buffer.from(await patched.blob.arrayBuffer()));
@@ -178,6 +195,20 @@ test("compatible HDR and AV1 MP4s can bypass browser re-encoding", async () => {
       assert.deepEqual(audio(out).slice(0, packets.length), packets);
     }
   }
+});
+
+test("copy mode prepares non-stereo audio even without a QuickTime brand", async () => {
+  const source = path.join(dir, "mono.mov");
+  const made = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=128x72:r=30:d=1",
+    "-f", "lavfi", "-i", "sine=sample_rate=44100:d=1", "-c:v", "libx264", "-ac", "1", "-c:a", "pcm_s16le", source]);
+  assert.equal(made.status, 0, made.stderr?.toString());
+  const bytes = await readFile(source);
+  bytes.write("isom", 8);
+  const result = await convert(new File([bytes], "mono.mov"),
+    { ...DEFAULT_RECIPE, encode: { ...DEFAULT_RECIPE.encode, reencode: false } });
+  assert.equal(result.info.reencoded, false);
+  assert.equal(result.info.width, 128);
+  assert.deepEqual(result.checks.filter(c => !c.ok && !c.warn), []);
 });
 
 test("sources this machine can't re-encode keep their original video and still get patched", async () => {
@@ -228,6 +259,8 @@ test("ProRes MOV loads its decoder on demand and preserves decodable PCM audio",
     "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s16le", "-shortest", source]);
   assert.equal(made.status, 0, made.stderr?.toString());
   const input = new Input({ source: new BlobSource(new Blob([await readFile(source)])), formats: ALL_FORMATS });
+  await assert.rejects(convert(new File([await readFile(source)], "prores.mov"),
+    { ...DEFAULT_RECIPE, encode: { ...DEFAULT_RECIPE.encode, reencode: false } }), /copied ProRes/);
   try {
     const stages = [];
     await prepareInputDecoders(input, stage => stages.push(stage.label));

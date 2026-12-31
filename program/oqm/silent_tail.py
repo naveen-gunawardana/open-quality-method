@@ -21,9 +21,12 @@ def patch(src, dst):
 
 
 def _packets(path):
-    return json.loads(ff.run([ff._find("ffprobe") or "ffprobe", "-v", "error", "-select_streams", "a:0",
+    packets = json.loads(ff.run([ff._find("ffprobe") or "ffprobe", "-v", "error", "-select_streams", "a:0",
                               "-show_packets", "-show_data_hash", "sha256", "-show_entries",
                               "packet=data_hash,size", "-of", "json", str(path)]).stdout)["packets"]
+    # ffprobe 9 adds terminal discard padding and sample-description side data.
+    # Compare encoded bytes here. audio_tail_check verifies the stts timeline separately.
+    return [{"data_hash": p["data_hash"], "size": p["size"]} for p in packets]
 
 
 def audio_tail_check(src, out):

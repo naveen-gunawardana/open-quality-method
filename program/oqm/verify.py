@@ -59,7 +59,7 @@ def verify(src, out, *, silent_tail=False):
                             warn=(0 <= dur_b - dur_a <= 0.5) if silent_tail else has_decoy))
 
     primary = ["v:0"] + (["a:0"] if _streams(a, "audio") else [])
-    errors = "\n".join(e for e in (ff.decode_errors(out, spec) for spec in primary) if e)
+    errors = "\n".join(e for e in (ff.decode_errors(out, spec, silent_tail=silent_tail) for spec in primary) if e)
     checks.append(Check("video + primary audio decode clean", not errors,
                         "clean" if not errors else errors.splitlines()[0][:120]))
     if has_decoy:

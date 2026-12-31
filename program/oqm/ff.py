@@ -69,10 +69,13 @@ def decoded_hash(path, spec="v:0"):
     return m.group(1) if m else None
 
 
-def decode_errors(path, spec=None):
+def decode_errors(path, spec=None, *, silent_tail=False):
     """Full decode of one stream (or all); returns ffmpeg's error output (empty = clean)."""
-    proc = ffmpeg("-v", "error", "-i", str(path), "-map", f"0:{spec}" if spec else "0", "-f", "null", "-", check=False)
-    return proc.stderr.strip()
+    # FFmpeg 9 reports SL+SR for the last eight silent packets. Route both decoded
+    # channels by index before the null muxer's PCM conversion, without touching the file.
+    filters = ["-af", "channelmap=map=0|1:channel_layout=stereo"] if silent_tail and spec == "a:0" else []
+    proc = ffmpeg("-v", "error", "-i", str(path), "-map", f"0:{spec}" if spec else "0", *filters, "-f", "null", "-", check=False)
+    return proc.stderr.strip() or (f"Decode exited with status {proc.returncode}" if proc.returncode else "")
 
 
 def has_filter(name):

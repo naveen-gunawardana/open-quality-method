@@ -14,7 +14,7 @@ import {
   canEncodeAudio,
   canEncodeVideo,
 } from "mediabunny";
-import { DEFAULT_PATCH, OqmError, checkHdrRemux, isPatchReady, patchVideo, type Check, type PatchOptions } from "./patch";
+import { DEFAULT_PATCH, OqmError, isPatchReady, patchVideo, type Check, type PatchOptions } from "./patch";
 
 import { silentTail } from "./silentTail";
 
@@ -85,6 +85,7 @@ class UnsupportedHdrReencode extends OqmError {}
 export type ConvertResult = {
   /** Set when this machine couldn't re-encode, so the original video was kept. */
   fallback?: string;
+  alphaWarning?: string;
   blob: Blob;
   checks: Check[];
   applied: string[];
@@ -95,7 +96,7 @@ export type ConvertResult = {
 
 const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
 
-type Probe = { videoCodec: string; width: number; height: number; fps: number; duration: number; codec: string; packets: number; hasAudio: boolean; channels: number; mbps: number; hdr: boolean; color: VideoColorSpaceInit };
+type Probe = { videoCodec: string; width: number; height: number; fps: number; duration: number; codec: string; packets: number; hasAudio: boolean; channels: number; alpha: boolean; audioReady: boolean; mbps: number; hdr: boolean; color: VideoColorSpaceInit };
 
 class UnreadableInput extends OqmError {}
 
@@ -122,6 +123,8 @@ async function probe(blob: Blob): Promise<Probe> {
       codec: (await video.getCodecParameterString()) ?? videoCodec,
       packets: stats.packetCount,
       hasAudio: !!audio,
+      alpha: videoCodec === "prores" && await video.canBeTransparent(),
+      audioReady: audio?.numberOfChannels === 2 && await audio.getCodecParameterString() === "mp4a.40.2",
       channels: audio ? await audio.getNumberOfChannels() : 0,
       mbps: stats.averageBitrate / 1e6,
       hdr: await video.hasHighDynamicRange(),
@@ -240,7 +243,7 @@ async function reencodeOnce(file: Blob, src: Probe, e: EncodeOptions, audioBps: 
   onStage(stage);
   if (src.hdr) throw new UnsupportedHdrReencode("HDR/wide-gamut video needs an SDR export for re-encoding. Export in SDR (Rec. 709) with H.264 video and AAC stereo audio.");
   if (typeof VideoEncoder === "undefined") {
-    throw new CannotReencode("This browser can't encode video. Use a recent Chrome, Edge or Safari, or turn off re-encode in the options.");
+    throw new CannotReencode("This browser can't encode video. Use a recent Chrome, Edge or Safari, or export H.264 with stereo AAC in your editor.");
   }
   const size = targetSize(src, e.size);
   const width = size.width ?? src.width;
@@ -384,8 +387,16 @@ export async function convert(
 
   let base: Blob = file;
   let fallback: string | undefined;
+  const alphaWarning = src.alpha
+    ? "This ProRes format supports transparency. The encoded MP4 discards alpha. Check the background before posting."
+    : undefined;
   const silent = recipe.method === "silent-tail";
-  if (silent && src.hdr && await isQuickTime(file)) await checkHdrRemux(file);
+  const needsAudio = silent && !src.audioReady && KEEPABLE.includes(src.videoCodec);
+  if (silent && !recipe.encode.reencode && src.videoCodec === "prores") {
+    throw new OqmError(src.hdr
+      ? "HDR ProRes requires a colour-converted SDR export or an HDR HEVC MOV."
+      : "Chrome can't play copied ProRes video. Turn on Re-encode before patching to create H.264 video.");
+  }
   if (recipe.encode.reencode) {
     try {
       base = await reencode(file, src, recipe.encode, onStage, signal, silent);
@@ -396,7 +407,7 @@ export async function convert(
       const hdr = error instanceof UnsupportedHdrReencode;
       // Prefer the original HDR sample description. QuickTime needs MP4 audio tables.
       const quickTime = await isQuickTime(file);
-      if ((hdr && !quickTime) || (machine && src.videoCodec === "av1")) {
+      if ((hdr && !quickTime && !needsAudio) || (machine && src.videoCodec === "av1")) {
         if (quickTime || !(await isPatchReady(file))) {
           if (hdr) throw error;
           throw new CannotReencode("This browser couldn't re-encode the AV1 video. Export an SDR H.264 MP4 with AAC stereo audio, or try Chrome or Edge.");
@@ -415,14 +426,14 @@ export async function convert(
       const reason = hdr ? "Browser re-encoding requires an SDR source." : "This device couldn't re-encode your video.";
       fallback = `${reason} OQM kept your original video and patched it.${lost ? ` Your ${lost} setting wasn't applied.` : ""}`;
     }
-  } else if (silent && (await isQuickTime(file))) base = await keepVideo(file, recipe.encode.audioKbps, onStage, signal);
+  } else if (silent && (needsAudio || await isQuickTime(file))) base = await keepVideo(file, recipe.encode.audioKbps, onStage, signal);
   else if (!(await isPatchReady(file))) base = await remux(file, onStage, signal);
   if (signal?.aborted) throw new OqmError("Stopped.");
 
   onStage({ id: "patch", label: "Applying the patch", progress: null });
   let result;
   try {
-    result = silent ? await silentTail(base) : await patchVideo(base, recipe.patch);
+    result = silent ? await silentTail(base, src.hdr && base !== file ? file : undefined) : await patchVideo(base, recipe.patch);
   } catch (error) {
     // Rebuild the sample tables once, without relaxing silent-tail's timing checks.
     if (!silent || base !== file || signal?.aborted || !(error instanceof OqmError)
@@ -441,7 +452,7 @@ export async function convert(
         || Math.abs(originalAudio.end - rebuiltAudio.end) > 0.001) throw error;
       if (signal?.aborted) throw new OqmError("Stopped.");
       onStage({ id: "patch", label: "Retrying with rebuilt audio timing", progress: null });
-      result = await silentTail(rebuilt);
+      result = await silentTail(rebuilt, src.hdr ? file : undefined);
       result.notes.push("OQM rebuilt the MP4 timing tables. Check audio sync before posting.");
       base = rebuilt;
     } catch {
@@ -482,6 +493,7 @@ export async function convert(
   return {
     ...result,
     fallback,
+    alphaWarning,
     checks,
     info: {
       width: after.width,

@@ -493,6 +493,7 @@ function RunCard({ run, showFile }: { run: Run; showFile: boolean }) {
             {run.result.info.reencoded ? "" : " · not re-encoded"}
           </div>
           {run.result.fallback && <p className="run-meta" role="status">{run.result.fallback}</p>}
+          {run.result.alphaWarning && <p className="run-meta" role="status">{run.result.alphaWarning}</p>}
           <div className="run-row">
             <a className="sun-action" href={run.url} download={outName} onClick={() => trackConversion(run, "downloaded", presetFor(run.recipe))}>
               Download MP4

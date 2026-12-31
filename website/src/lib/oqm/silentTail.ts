@@ -2,7 +2,7 @@
  * commit 348c179f21eef1202d22faabf704b80d78f216ca. Attribution/license: THIRD_PARTY_NOTICES.md.
  * No legacy patches are layered onto this recipe. Original media stays at its original offsets.
  */
-import { Box, OqmError, readTopLevel, type PatchResult } from "./patch";
+import { Box, OqmError, readTopLevel, restoreHdrMetadata, type PatchResult } from "./patch";
 
 const rates = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 const silentFrame = Uint8Array.of(33, 16, 4, 96, 140, 28);
@@ -105,12 +105,12 @@ function audioDescription(stsd: Box) {
   return { sampleRate: rates[rateIndex], payload: join(words(0, 2), sample, replacement) };
 }
 
-export async function silentTail(file: Blob): Promise<PatchResult> {
-  try { return await patchSilentTail(file); }
+export async function silentTail(file: Blob, hdrSource?: Blob): Promise<PatchResult> {
+  try { return await patchSilentTail(file, hdrSource); }
   catch (error) { if (error instanceof OqmError) throw error; throw new OqmError("Silent-tail: unsupported or malformed MP4. Turn on Re-encode before patching, or use a clean AAC-LC stereo export."); }
 }
 
-async function patchSilentTail(file: Blob): Promise<PatchResult> {
+async function patchSilentTail(file: Blob, hdrSource?: Blob): Promise<PatchResult> {
   const top = await readTopLevel(file), moovs = top.filter(b => b.type === "moov"), mdats = top.filter(b => b.type === "mdat");
   requireThat(top.length > 0 && top.length < 10000 && top[top.length - 1].start + top[top.length - 1].size === file.size && !top.some(b => ["moof", "sidx", "mfra", "ssix"].includes(b.type)), "unsupported file layout or already patched file");
   requireThat(moovs.length === 1 && mdats.length > 0 && moovs[0].header === 8 && moovs[0].size <= 32 * 1024 * 1024, "unsupported movie index");
@@ -119,6 +119,7 @@ async function patchSilentTail(file: Blob): Promise<PatchResult> {
   const kind = (t: Box) => String.fromCharCode(...child(t, "mdia", "hdlr").payload.slice(8, 12));
   const audioTracks = tracks.filter(t => kind(t) === "soun");
   requireThat(audioTracks.length === 1 && tracks.filter(t => kind(t) === "vide").length === 1, "requires one video and one audio track");
+  if (hdrSource) await restoreHdrMetadata(hdrSource, child(tracks.find(t => kind(t) === "vide")!, "mdia", "minf", "stbl", "stsd"));
   const audio = audioTracks[0], media = child(audio, "mdia"), minf = child(media, "minf"), stbl = child(minf, "stbl");
   const dref = child(minf, "dinf", "dref").payload, refs = parseBoxes(dref.slice(8));
   requireThat(read(dref, 0) === 0 && read(dref, 4) === refs.length && refs.length && refs.every(r => r.type === "url " && read(r.payload, 0) === 1), "external media references unsupported");
